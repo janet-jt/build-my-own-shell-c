@@ -33,6 +33,9 @@ typedef enum {
   BUILTIN_CD,
   BUILTIN_HISTORY,
   BUILTIN_JOBS,
+  BUILTIN_FG,
+  BUILTIN_BG,
+  BUILTIN_KILL,
   BUILTIN_UNKNOWN
 } Builtin;
 
@@ -42,7 +45,8 @@ typedef enum {
   TOKEN_STDERR_REDIRECT,
   TOKEN_STDOUT_APPEND,
   TOKEN_STDERR_APPEND,
-  TOKEN_PIPE
+  TOKEN_PIPE,
+  TOKEN_JOBS
 } TokenType;
 
 typedef struct {
@@ -86,6 +90,9 @@ static const char *builtin_commands[] = {
   "type",
   "history",
   "jobs",
+  "fg",
+  "bg",
+  "kill",
   NULL
 };
 
@@ -570,6 +577,15 @@ int execute_command(ParsedCommand command, int *history_pending_counter) {
       jobs_builtin();
     } 
   }
+  else if (strncmp(command.argv[0], "fg" , 2) == 0 && strlen(command.argv[0]) == 2) {
+    jobs_builtin();
+  }
+  else if (strncmp(command.argv[0], "bg" , 2) == 0 && strlen(command.argv[0]) == 2) {
+    jobs_builtin();
+  }
+  else if (strncmp(command.argv[0], "kill" , 4) == 0 && strlen(command.argv[0]) == 4) {
+    jobs_builtin();
+  }
   else if (strncmp(command.argv[0], "pwd", 3) == 0 && strlen(command.argv[0]) == 3) {
     pwd_builtin();
   }
@@ -881,6 +897,9 @@ Builtin type_command(const char *cmd) {
   if (strncmp(cmd, "cd", 2) == 0 && strlen(cmd) == 2) return BUILTIN_CD;
   if (strncmp(cmd, "history", 7) == 0 && strlen(cmd) == 7) return BUILTIN_HISTORY;
   if (strncmp(cmd, "jobs", 4) == 0 && strlen(cmd) == 4) return BUILTIN_JOBS;
+  if (strncmp(cmd, "bg", 2) == 0 && strlen(cmd) == 2) return BUILTIN_BG;
+  if (strncmp(cmd, "fg", 2) == 0 && strlen(cmd) == 2) return BUILTIN_FG;
+  if (strncmp(cmd, "kill", 4) == 0 && strlen(cmd) == 4) return BUILTIN_KILL;
   return BUILTIN_UNKNOWN;
 }
 
@@ -903,6 +922,9 @@ void type_builtin(const char *cmd) {
     case BUILTIN_CD:
     case BUILTIN_HISTORY:
     case BUILTIN_JOBS:
+    case BUILTIN_BG:
+    case BUILTIN_FG:
+    case BUILTIN_KILL:
       printf("%s is a shell builtin\n", cmd);
       break;
     case BUILTIN_UNKNOWN:
@@ -1154,6 +1176,7 @@ int pipeline_executor(ParsedCommand commands[], size_t command_count, int *histo
   int exit_code = 0;
   int pipe_fd[2];
 
+  pid_t pipelind_pgid = 0;  
   pid_t commands_pid[command_count];
 
   for(size_t i = 0; i < command_count; i++) {
@@ -1169,8 +1192,13 @@ int pipeline_executor(ParsedCommand commands[], size_t command_count, int *histo
         perror("fork");
         return -1;
       }
-      
+
       if (commands_pid[i] == 0) {
+        if(setpgid(0, 0) == -1) {
+          perror("setpgid child");
+          _exit(EXIT_FAILURE);
+        }
+
         close(pipe_fd[0]);
         if (dup2(pipe_fd[1], STDOUT_FILENO) == -1) {
           fprintf(stderr, "Failed to duplicate.\n");
@@ -1180,6 +1208,12 @@ int pipeline_executor(ParsedCommand commands[], size_t command_count, int *histo
 
         int executed_state = execute_command(commands[i], history_pending_counter);
         exit(executed_state == -1 ? EXIT_FAILURE : EXIT_SUCCESS);
+      }
+      else {
+        pipelind_pgid = commands_pid[i];
+        if(setpgid(commands_pid[i], pipelind_pgid) == -1){
+          perror("setpgid parent");
+        }
       }
       close(pipe_fd[1]);
       prev_pipe_read = pipe_fd[0];
@@ -1192,15 +1226,25 @@ int pipeline_executor(ParsedCommand commands[], size_t command_count, int *histo
       }
 
       if (commands_pid[i] == 0) {
+        if(setpgid(0, pipelind_pgid) == -1) {
+          perror("setpgid child");
+          _exit(EXIT_FAILURE);
+        }
+
         close(pipe_fd[1]);
         if (dup2(pipe_fd[0], STDIN_FILENO) == -1) {
           fprintf(stderr, "Failed to duplicate.\n");
           _exit(1);
         }
         close(pipe_fd[0]);
-        
+
         int executed_state = execute_command(commands[i], history_pending_counter);
         exit(executed_state == -1 ? EXIT_FAILURE : EXIT_SUCCESS);
+      }
+      else {
+        if(setpgid(commands_pid[i], pipelind_pgid) == -1){
+          perror("setpgid parent");
+        }
       }
     }
     else {
@@ -1215,8 +1259,14 @@ int pipeline_executor(ParsedCommand commands[], size_t command_count, int *histo
         perror("fork");
         return -1;
       }
+      
 
       if (commands_pid[i] == 0) {
+        if(setpgid(0, pipelind_pgid) == -1) {
+          perror("setpgid child");
+          _exit(EXIT_FAILURE);
+        }
+
         if (dup2(prev_pipe_read, STDIN_FILENO) == -1) {
           fprintf(stderr, "Failed to duplicate.\n");
           _exit(1);
@@ -1230,8 +1280,14 @@ int pipeline_executor(ParsedCommand commands[], size_t command_count, int *histo
         }
         close(pipe_fd[1]);
         
+        
         int executed_state = execute_command(commands[i], history_pending_counter);
         exit(executed_state == -1 ? EXIT_FAILURE : EXIT_SUCCESS); 
+      }
+      else {
+        if(setpgid(commands_pid[i], pipelind_pgid) == -1){
+          perror("setpgid parent");
+        }
       }
 
       close(pipe_fd[1]);
