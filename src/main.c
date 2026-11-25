@@ -46,7 +46,7 @@ typedef enum {
   TOKEN_STDOUT_APPEND,
   TOKEN_STDERR_APPEND,
   TOKEN_PIPE,
-  TOKEN_JOBS
+  TOKEN_BACKGROUND
 } TokenType;
 
 typedef struct {
@@ -68,6 +68,12 @@ typedef struct {
   char *stderr_output_file;
   char *argv[MAX_ARGS + 1];
 } ParsedCommand;
+
+typedef struct {
+    size_t command_start;
+    size_t command_count;
+    int background;
+} ParsedPipeline;
 
 enum quote_state {
   OUTSIDE,
@@ -98,8 +104,14 @@ static const char *builtin_commands[] = {
 
 Builtin type_command(const char *cmd);
 char* get_history_env();
+static void free_tokens(Token tokens[], size_t token_count);
+static int emit_token(Token tokens[], size_t capacity, size_t *count, TokenType type, const char *text);
+static int append_character(char buffer[], size_t *length, char c);
 int tokenize(const char *input, Token tokens[], size_t capacity);
-int parse_token(const Token tokens[], size_t token_count, ParsedCommand commands[], size_t command_capacity);
+void initialize_command(ParsedCommand *command);
+static int dispatch_pipeline(ParsedCommand commands[], const ParsedPipeline *pipeline, int *history_pending_counter);
+static int restore_standard_fds(int saved[3]);
+int parse_token(const Token tokens[], size_t token_count, ParsedCommand commands[], size_t command_capacity, ParsedPipeline piplines[], size_t pipeline_capacity);
 int execute_command(ParsedCommand command, int *history_pending_counter);
 static int is_first_command(int start);
 char **shell_completion(const char *input, int start, int end);
@@ -121,11 +133,12 @@ int std_redirection(enum redirection_mode stdout_redirect_mode,
                     const char *stdout_output_file, 
                     const char *stderr_output_file);
 int pipeline_executor(ParsedCommand commands[], size_t command_capacity, int *history_pending_counter);
-void free_tokens(Token tokens[], size_t token_count);
 
 int main(void) {
   char *history_env_path = NULL;
   int history_pending_counter = 0;
+  int stop_shell = 0;
+
   setbuf(stdout, NULL);
 
   rl_attempted_completion_function = shell_completion;
@@ -136,18 +149,10 @@ int main(void) {
     read_history(history_env_path);
   }
   
-  while (1) {
-    int token_count, executed_state;
-    char *input;
-    int stdin_fd = dup(STDIN_FILENO);
-    int stdout_fd = dup(STDOUT_FILENO);
-    int stderr_fd = dup(STDERR_FILENO);
-    
-    size_t command_capacity = 1;
-    
-    fflush(stdout);
-    input = readline("$ ");
-    if(input == NULL) {
+  while (!stop_shell) {
+    char *input = readline("$ ");
+
+    if (input == NULL) {
       break;
     }
 
@@ -160,79 +165,92 @@ int main(void) {
     history_pending_counter++;
 
     Token tokens[INPUT_SIZE];
-    
-    token_count = tokenize(input, tokens, sizeof tokens / sizeof tokens[0]);  
 
-    for (size_t i = 0; i < (size_t)token_count; i++) {
-      const Token *token = &tokens[i];
-      if(token->type == TOKEN_PIPE) {
-        command_capacity++;
-      }
+    int token_count = tokenize(input, tokens, sizeof tokens / sizeof tokens[0]);
+
+    if (token_count == -1) {
+      free(input);
+      continue;
     }
 
-    if (command_capacity > MAX_PIPE_LIMIT) {
-      free_tokens(tokens, token_count);
-      fprintf(stderr, "maximum pipe limit exceeded\n");
+    if (token_count == 0) {
+      free(input);
+      continue;
+    }
+
+    ParsedCommand *commands = calloc((size_t)token_count, sizeof *commands);
+
+    ParsedPipeline *pipelines = calloc((size_t)token_count, sizeof *pipelines);
+
+    if (commands == NULL || pipelines == NULL) {
+      perror("calloc");
+      free(commands);
+      free(pipelines);
+      free_tokens(tokens, (size_t)token_count);
+      free(input);
       break;
     }
 
-    ParsedCommand commands[command_capacity];
+    int pipeline_count = parse_token(tokens, (size_t)token_count, commands, (size_t)token_count, pipelines, (size_t)token_count);
 
-    int command_count = parse_token(tokens, (size_t)token_count, commands, command_capacity);
+    if (pipeline_count >= 0) {
+      for (int p = 0; p < pipeline_count; p++) {
+        int saved[3] = {-1, -1, -1};
+        int save_failed = 0;
 
-    if (command_count == 0) {
-      continue;
-    }
+        for (int fd = 0; fd < 3; fd++) {
+          saved[fd] = dup(fd);
 
-    if (command_count == -1) {
-      continue;
-    }
+          if (saved[fd] == -1) {
+            perror("dup");
+            save_failed = 1;
+            break;
+          }
+        }
 
-    if (command_count > 1) {
-      executed_state = pipeline_executor(commands, (size_t)command_capacity, &history_pending_counter);
-    } else {
-      executed_state = execute_command(commands[0], &history_pending_counter);
-    }    
+        if (save_failed) {
+          for (int fd = 0; fd < 3; fd++) {
+            if (saved[fd] != -1) {
+              close(saved[fd]);
+            }
+          }
 
-    if (executed_state == 1) {
-      if (history_env_path != NULL && history_env_path[0] != '\0') {
-        int error = write_history(history_env_path);
+          stop_shell = 1;
+          break;
+        }
 
-        if (error != 0) {
-          fprintf(stderr, "history: cannot save %s: %s\n", history_env_path, strerror(error));
+        int executed_state = dispatch_pipeline(commands, &pipelines[p], &history_pending_counter);
+        fflush(NULL);
+
+        if (restore_standard_fds(saved) == -1) {
+          stop_shell = 1;
+          break;
+        }
+
+        if (executed_state == 1) {
+          stop_shell = 1;
+          break;
         }
       }
-
-      free(history_env_path);
-      free_tokens(tokens, token_count);
-      break;
     }
-
-    if (executed_state == -1) {
-      continue;
-    }
-
-    free_tokens(tokens, token_count);
-
-    if (dup2(stdin_fd, STDIN_FILENO) == -1) {
-      fprintf(stderr, "Failed to duplicate.\n");
-      break;
-    }
-
-    if (dup2(stdout_fd, STDOUT_FILENO) == -1) {
-      fprintf(stderr, "Failed to duplicate.\n");
-      break;
-    }
-
-    if (dup2(stderr_fd, STDERR_FILENO) == -1) {
-      fprintf(stderr, "Failed to duplicate.\n");
-      break;
-    }
+    free(commands);
+    free(pipelines);
+    free_tokens(tokens, (size_t)token_count);
+    free(input);
 
   }
 
-  
+  if (history_env_path != NULL) {
+    int error = write_history(history_env_path);
+
+    if (error != 0) {
+      fprintf(stderr, "history: cannot save %s: %s\n", history_env_path, strerror(error));
+    }
+  }
+
+  free(history_env_path);
   return 0;
+  
 }
 
 char* get_history_env() {
@@ -245,203 +263,232 @@ char* get_history_env() {
   return strdup(history_env_path);
 }
 
-int tokenize(const char *input, Token tokens[], size_t capacity) {
-  int token_count = 0;
-  int arg_len = 0;
-  int arg_started = 0;
-  int escape_flag = 0;
-  enum quote_state single_quote = OUTSIDE;
-  enum quote_state double_quote = OUTSIDE;
 
-  char current_arg[MAX_ARG_LEN];
+static void free_tokens(Token tokens[], size_t token_count) {
+  for (size_t i = 0; i < token_count; i++){
+    free(tokens[i].text);
+    tokens[i].text = NULL;
+  }
+}
 
-  for(int i = 0; ; i++) {
-    tokens[token_count].text = NULL;
-    if ((size_t)token_count >= capacity) {
+static int emit_token(Token tokens[], size_t capacity, size_t *count, TokenType type, const char *text) {
+  if (*count >= capacity) {
+    fprintf(stderr, "tokenize: too many tokens\n");
+    return -1;
+  }
+
+  char *copy = NULL;
+
+  if(text != NULL) {
+    copy = strdup(text);
+
+    if (copy == NULL) {
+      perror("strdup");
       return -1;
     }
+  }
+
+  tokens[*count].type = type;
+  tokens[*count].text = copy;
+  (*count)++;
+
+  return 0;
+}
+
+static int append_character(char buffer[], size_t *length, char c) {
+  if (*length >= MAX_ARG_LEN - 1) {
+    fprintf(stderr, "tokenize: argument too long\n");
+    return -1;
+  }
+  
+  buffer[(*length)++] = c;
+  return 0;
+}
+
+int tokenize (const char *input, Token tokens[], size_t capacity) {
+  size_t count = 0;
+  size_t length = 0;
+
+  int started = 0;
+  int protected_word = 0;
+
+  char quote = '\0';
+  char word[MAX_ARG_LEN];
+
+  for (size_t i = 0; ; i++) {
     char c = input[i];
+
     if (c == '\0') {
-      if (single_quote == OUTSIDE && double_quote == OUTSIDE && escape_flag == 0) {
-        if (arg_started || arg_len > 0) {
-          current_arg[arg_len] = '\0';
-          tokens[token_count].type = TOKEN_WORD;
-          tokens[token_count].text = strdup(current_arg);
-          token_count++;
+      if (quote != '\0') {
+        fprintf(stderr, "syntax error: unclosed quote\n");
+        goto fail;
+      }
+
+      if (started) {
+        word[length] = '\0';
+
+        if(emit_token(tokens, capacity, &count, TOKEN_WORD, word) == -1) {
+          goto fail;
         }
-        break;
       }
-      else {
-        return -1;
-      }
+
+      return (int)count;
     }
-    else if (escape_flag) {
-      if (single_quote == INSIDE) {
-        current_arg[arg_len++] = c;
+
+    if (quote == '\'') {
+      if ( c == '\'') {
+        quote = '\0';
       }
-      else if (double_quote == INSIDE) {
-        if (c == '\\') {
-          current_arg[arg_len++] = c;
-        }
-        else if (c == '"') {
-          current_arg[arg_len++] = c;
-        }
-        else {
-          current_arg[arg_len++] = '\\';
-          current_arg[arg_len++] = c;
-        }
-      } else {
-        current_arg[arg_len++] = c;
+      else if (append_character(word, &length, c) == -1) {
+        goto fail;
       }
-      escape_flag = 0;
+
+      continue;
     }
-    else if (c == '\\') {
-      if (single_quote == INSIDE) {
-        current_arg[arg_len++] = c;
-        escape_flag = 0;
-      } 
-      else {
-        escape_flag = 1;
-        arg_started = 1;
+
+    if (c == '\\') {
+      char next = input[i + 1];
+
+      if (next == '\0') {
+        fprintf(stderr, "syntax error: trailing backslash\n");
+        goto fail;
       }
-    }
-    else if (c == ' ') {
-      if (arg_started) {
-        if (single_quote == INSIDE || double_quote == INSIDE || escape_flag) {
-          if (arg_len < MAX_ARG_LEN - 1) {
-              current_arg[arg_len++] = c;
-              escape_flag = 0;
+
+      protected_word = 1;
+
+      if (quote == '"') {
+        if (next == '"' || next == '\\' || next == '$' || next =='`') {
+          if (append_character(word, &length, next) == -1 ) {
+            goto fail;
           }
-        }
-        else {
-          current_arg[arg_len] = '\0';
-          tokens[token_count].type = TOKEN_WORD;
-          tokens[token_count].text = strdup(current_arg);
-          arg_len = 0;
-          arg_started = 0;
-          token_count++;
-        }
-      }
-    }
-    else {
-      if (c == '\'' && escape_flag == 0) {
-        if (single_quote == INSIDE && double_quote == OUTSIDE) {
-          single_quote = OUTSIDE;
+
+          started = 1;
+          i++;
         } 
-        else if (single_quote == OUTSIDE && double_quote == OUTSIDE) {
-          single_quote = INSIDE;
-          arg_started = 1;
+        else if (next == '\n') {
+          i++;
         }
         else {
-          if (arg_len < MAX_ARG_LEN - 1) {
-            current_arg[arg_len++] = c;
+          if (append_character(word, &length, '\\') == -1) {
+            goto fail;
           }
-          arg_started = 1;
-        }
-      } 
-      else if (c == '\"' && escape_flag == 0) {
-        if (single_quote == OUTSIDE && double_quote == INSIDE) {
-          double_quote = OUTSIDE;
-        }
-        else if (single_quote == OUTSIDE && double_quote == OUTSIDE) {
-          double_quote = INSIDE;
-          arg_started = 1;
-        }
-        else {
-          if (arg_len < MAX_ARG_LEN - 1) {
-            current_arg[arg_len++] = c;
-          }
-          arg_started = 1;
+
+          started = 1;
         }
       }
-      else if (c == '>' && escape_flag == 0 && single_quote == OUTSIDE && double_quote == OUTSIDE) {  
-        int is_append = (input[i + 1] == '>');
-        int std_stream = 0;  
-
-        if (arg_len == 1 && (current_arg[0] == '1' || current_arg[0] == '2')) {
-          std_stream = (current_arg[0] == '2')
-                          ? STDERR_FILENO
-                          : STDOUT_FILENO;
-          arg_len = 0;
-          arg_started = 0;
-          current_arg[0] = '\0';
-        }
-
-        if (arg_started) {
-
-          if((size_t)token_count >= capacity) {
-            return -1;
+      else {
+        if (next != '\n') {
+          if (append_character(word, &length, next) == -1) {
+            goto fail;
           }
 
-          current_arg[arg_len] = '\0';
-
-          char *text = strdup(current_arg);
-
-          tokens[token_count].type = TOKEN_WORD;
-          tokens[token_count].text = text;
-          token_count++;
-
-          arg_len = 0;
-          arg_started = 0;
-          current_arg[0] = '\0';
+          started = 1;
         }
 
-        if((size_t)token_count >= capacity) {
-          return -1;
+        i++;
+      }
+      
+      continue;
+    }
+
+    if (quote == '"') {
+      if (c == '"') {
+        quote = '\0';
+      } else if (append_character(word, &length, c) == -1) {
+        goto fail;
+      }
+
+      continue;
+    }
+
+    if (c == '\'' || c == '"') {
+            quote = c;
+            started = 1;
+            protected_word = 1;
+            continue;
+    }
+
+
+    if (c == ' ' || c == '\t' || c == '\n') {
+      if (started) {
+        word[length] = '\0';
+
+        if (emit_token(tokens, capacity, &count, TOKEN_WORD, word) == -1) {
+            goto fail;
+        }
+      }
+
+      length = 0;
+      started = 0;
+      protected_word = 0;
+      continue;
+    }
+
+    if (c == '>' || c == '|' || c == '&') {
+      TokenType type;
+      int stderr_redirect = 0;
+
+      if((c == '&' && input[i + 1] == '&') || 
+         (c == '|' && input[i + 1] == '|') ||
+         (c == '|' && input[i + 1] == '&')) {
+          fprintf(stderr, "syntax error: operator '%c%c' is not supported yet\n", c, input[i + 1]);
+          goto fail;
+      }
+
+      if (c == '>' && !protected_word && length == 1 && (word[0] == '1' || word[0] == '2')) {
+        stderr_redirect = (word[0] == '2');
+        length = 0;
+        started = 0;
+      }
+
+      if (started) {
+        word[length] = '\0';
+
+        if (emit_token(tokens, capacity, &count, TOKEN_WORD, word) == -1) {
+          goto fail;
+        }
+      }
+
+      length = 0;
+      started = 0;
+      protected_word = 0;
+
+      if (c == '>') {
+        int append = (input[i + 1] == '>');
+
+        if (stderr_redirect) {
+          type = append ? TOKEN_STDERR_APPEND : TOKEN_STDERR_REDIRECT;
+        }
+        else {
+          type = append ? TOKEN_STDOUT_APPEND : TOKEN_STDOUT_REDIRECT;
         }
 
-        if (std_stream == STDERR_FILENO) {
-          tokens[token_count].type = is_append ? TOKEN_STDERR_APPEND : TOKEN_STDERR_REDIRECT;
-        } else {
-          tokens[token_count].type = is_append ? TOKEN_STDOUT_APPEND : TOKEN_STDOUT_REDIRECT;
-        }
-        
-        tokens[token_count].text = NULL;
-        token_count++;
-
-        if (is_append) {
+        if (append) {
           i++;
         }
       }
-      else if (c == '|' && escape_flag == 0 && single_quote == OUTSIDE && double_quote == OUTSIDE) {
-        if (arg_started) {
-
-          if((size_t)token_count >= capacity) {
-            return -1;
-          }
-
-          current_arg[arg_len] = '\0';
-
-          char *text = strdup(current_arg);
-
-          tokens[token_count].type = TOKEN_WORD;
-          tokens[token_count].text = text;
-          token_count++;
-
-          arg_len = 0;
-          arg_started = 0;
-          current_arg[0] = '\0';
-        }
-
-        if((size_t)token_count >= capacity) {
-          return -1;
-        }
-
-        tokens[token_count].type = TOKEN_PIPE;
-        tokens[token_count].text = NULL;
-        token_count++;
-      }
       else {
-        if (arg_len < MAX_ARG_LEN - 1) {
-            current_arg[arg_len++] = c;
-        }
-        arg_started = 1;
-        escape_flag = 0;
+        type = (c == '|') ? TOKEN_PIPE : TOKEN_BACKGROUND;
       }
+
+      if (emit_token(tokens, capacity, &count, type, NULL) == -1) {
+        goto fail;
+      }
+
+      continue;
     }
+
+    if (append_character(word, &length, c) == -1) {
+      goto fail;
+    }
+
+    started = 1;
+
   }
-  
-  return token_count;
+
+fail:
+  free_tokens(tokens, count);
+  return -1;
 }
 
 void initialize_command(ParsedCommand *command) {
@@ -453,107 +500,195 @@ void initialize_command(ParsedCommand *command) {
   command->stderr_output_file = NULL;
 }
 
-int parse_token(const Token tokens[], size_t token_count, ParsedCommand commands[], size_t command_capacity) {
+int parse_token(const Token tokens[], size_t token_count, ParsedCommand commands[], size_t command_capacity, ParsedPipeline pipelines[], size_t pipeline_capacity) {
   if (token_count == 0) {
     return 0;
   }
 
-  if (command_capacity == 0) {
-    fprintf(stderr, "Out of capacity.\n");
+  if (command_capacity == 0 || pipeline_capacity == 0) {
+    fprintf(stderr, "parse: out of capacity\n");
     return -1;
   }
-  int current_index = 0;
-  initialize_command(&commands[current_index]);
-  int expecting_stdout_output_file = 0;
-  int expecting_stderr_output_file = 0;
+
+  size_t current = 0;
+  size_t pipeline_start = 0;
+  size_t pipeline_count = 0;
+
+  int expecting_file = 0;
+
+  initialize_command(&commands[current]);
 
   for (size_t i = 0; i < token_count; i++) {
-    
     const Token *token = &tokens[i];
+    ParsedCommand *command = &commands[current];
 
-    // printf("token->type: %d, token->text: %s, STDMODE: %d, Outfile: %s\n", token->type, token->text, commands[current_index].stdout_mode, commands[current_index].stdout_output_file);
-
-    if (token->type == TOKEN_PIPE) {
-      if(expecting_stdout_output_file || expecting_stderr_output_file) {
-        fprintf(stderr, "syntax error: expected redirection filename.\n");
+    if (token->type == TOKEN_WORD) {
+      if (token->text == NULL) {
+        fprintf(stderr, "syntax error: invalid word\n");
         return -1;
       }
 
-      if (commands[current_index].argc == 0) {
-        fprintf(stderr, "syntax error: expected command before '|'.\n");
-        return -1;
+      if(expecting_file == 1) {
+        command->stdout_output_file = token->text;
+        expecting_file = 0;
       }
-      
-      if ((size_t)current_index + 1 >= command_capacity) {
-        fprintf(stderr, "Out of capacity");
-        return -1;
+      else if (expecting_file == 2) {
+        command->stderr_output_file = token->text;
+        expecting_file = 0;
       }
+      else {
+        if (command->argc >= MAX_ARGS) {
+          fprintf(stderr, "parse: too many arguments\n");
+          return -1;
+        }
 
-      current_index ++;
-      initialize_command(&commands[current_index]);
-      continue;
-    }
-
-    if (token->type == TOKEN_STDOUT_REDIRECT || token->type == TOKEN_STDOUT_APPEND) {
-      if(expecting_stdout_output_file || expecting_stderr_output_file) {
-        fprintf(stderr, "syntax error: expected redirection filename.\n");
-        return -1;
+        command->argv[command->argc++] = token->text;
+        command->argv[command->argc] = NULL;
       }
-    
-      commands[current_index].stdout_mode = (token->type == TOKEN_STDOUT_APPEND ? APPEND:OVERWRITE);
-      expecting_stdout_output_file = 1;
 
       continue;
     }
 
-    if (token->type == TOKEN_STDERR_REDIRECT || token->type == TOKEN_STDERR_APPEND) {
-      if(expecting_stdout_output_file || expecting_stderr_output_file) {
-        fprintf(stderr, "syntax error: expected redirection filename.\n");
-        return -1;
-      }
-    
-      commands[current_index].stderr_mode = (token->type == TOKEN_STDERR_APPEND ? APPEND:OVERWRITE);
-      expecting_stderr_output_file = 1;
-
-      continue;
-    }
-
-    if (token->type != TOKEN_WORD || token->text == NULL) {
-      fprintf(stderr, "syntax error: expected word.\n");
+    if (expecting_file != 0) {
+      fprintf(stderr, "syntx error: expected redirection filename\n");
       return -1;
     }
 
-    if (expecting_stdout_output_file) {
-      commands[current_index].stdout_output_file = token->text;
-      expecting_stdout_output_file = 0;
-    } 
-    else if (expecting_stderr_output_file) {
-      commands[current_index].stderr_output_file = token->text;
-      expecting_stderr_output_file = 0;
-    } 
-    else {
-      if (commands[current_index].argc >= MAX_ARGS) {
-        fprintf(stderr, "Error: Too many arguments (max %d).\n", MAX_ARGS);
-        return -1;
-      }
+    switch(token->type) {
+      case TOKEN_STDOUT_REDIRECT:
+      case TOKEN_STDOUT_APPEND:
+        command->stdout_mode = token->type == TOKEN_STDOUT_APPEND ? APPEND : OVERWRITE;
+        expecting_file = 1;
+        break;
+      
+      case TOKEN_STDERR_REDIRECT:
+      case TOKEN_STDERR_APPEND:
+        command->stdout_mode = token->type == TOKEN_STDERR_APPEND ? APPEND : OVERWRITE;
+        expecting_file = 2;
+        break;
 
-      commands[current_index].argv[commands[current_index].argc++] = token->text;
-      commands[current_index].argv[commands[current_index].argc] = NULL;
+      case TOKEN_PIPE:
+        if (command->argc == 0) {
+          fprintf(stderr, "syntax error: expected command before '|'\n");
+          return -1;
+        }
+
+        if (current - pipeline_start + 1 >= MAX_PIPE_LIMIT) {
+          fprintf(stderr, "maximum pipeline command limit exceeded\n");
+          return -1;
+        }
+
+        if (current + 1 >= command_capacity) {
+          fprintf(stderr, "parse: command capacity exceeded\n");
+          return -1;
+        }
+
+        current++;
+        initialize_command(&commands[current]);
+        break;
+      
+      case TOKEN_BACKGROUND:
+        if (command->argc == 0) {
+          fprintf(stderr, "syntax error: expected command before '&'\n");
+          return -1;
+        }
+
+        if (pipeline_count >= pipeline_capacity) {
+          fprintf(stderr, "parse: pipeline capacity exceeded\n");
+          return -1;
+        }
+
+        pipelines[pipeline_count++] = (ParsedPipeline) {
+          .command_start = pipeline_start,
+          .command_count = current - pipeline_start + 1,
+          .background = 1
+        };
+
+        if (i + 1 == token_count) {
+          return (int)pipeline_count;
+        }
+
+        if (current + 1 >= command_capacity) {
+          fprintf(stderr, "parse: command capacity exceeded\n");
+          return -1;
+        }
+
+        current++;
+        pipeline_start = current;
+        initialize_command(&commands[current]);
+        break;
+      default:
+          fprintf(stderr, "syntax error: unexpected token\n");
+          return -1;
     }
 
   }
 
-  if(expecting_stdout_output_file || expecting_stderr_output_file) {
-    fprintf(stderr, "syntax error: expected redirection filename.\n");
+  if (expecting_file != 0) {
+    fprintf(stderr, "syntax error: expected redirection filename\n");
     return -1;
   }
 
-  if (commands[current_index].argc == 0) {
-    fprintf(stderr, "syntax error: expected command.\n");
+  if (commands[current].argc == 0) {
+    fprintf(stderr, "parse: pipeline capacity exceeded\n");
     return -1;
   }
 
-  return current_index + 1;
+  if (pipeline_count >= pipeline_capacity) {
+    fprintf(stderr, "parse: pipeline capcity exceeded\n");
+    return -1;
+  }
+
+  pipelines[pipeline_count++] = (ParsedPipeline) {
+    .command_start = pipeline_start,
+    .command_count = current - pipeline_start + 1,
+    .background = 0
+  };
+
+  return (int)pipeline_count;
+
+}
+
+static int dispatch_pipeline(ParsedCommand commands[], const ParsedPipeline *pipeline, int *history_pending_counter) {
+  ParsedCommand *first = &commands[pipeline->command_start];
+
+  if (pipeline->background) {
+    fprintf(stderr, "background execution is parsed but hte job launcher is not connected yet\n");
+    return -1;
+  }
+
+  if (pipeline->command_count > 1) {
+    return pipeline_executor(first, pipeline->command_count, history_pending_counter);
+  }
+
+  return execute_command(first[0], history_pending_counter);
+  
+}
+
+static int restore_standard_fds(int saved[3]) {
+  int result = 0;
+
+  for (int fd = 0; fd < 3; fd++) {
+    if (saved[fd] == -1) {
+      continue;
+    }
+
+    int restored;
+
+    do {
+      restored = dup2(saved[fd], fd);
+    } while (restored == -1 && errno == EINTR);
+
+    if (restored == -1) {
+      perror("dup2 restore");
+      result = -1;
+    }
+
+    close(saved[fd]);
+    saved[fd] = -1;
+  }
+
+  return result;
 }
 
 int execute_command(ParsedCommand command, int *history_pending_counter) {
@@ -1309,11 +1444,4 @@ int pipeline_executor(ParsedCommand commands[], size_t command_count, int *histo
   }
 
   return exit_code;
-}
-
-void free_tokens(Token tokens[], size_t token_count) {
-  for (size_t i = 0; i < token_count; i++){
-    free(tokens[i].text);
-    tokens[i].text = NULL;
-  }
 }
