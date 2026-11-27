@@ -18,6 +18,7 @@
 #define MAX_ARGS 64
 #define MAX_ARG_LEN 128
 #define MAX_PIPE_LIMIT 32
+#define MAX_JOBS_LIMIT 64
 
 #define max(a, b) ({ \
     __typeof__(a) _a = (a); \
@@ -55,9 +56,9 @@ typedef struct {
 } Token;
 
 enum redirection_mode{
-  UNDEFINE,
-  OVERWRITE,
-  APPEND
+  REDIRECT_UNDEFINE,
+  REDIRECT_OVERWRITE,
+  REDIRECT_APPEND
 };
 
 typedef struct {
@@ -70,15 +71,39 @@ typedef struct {
 } ParsedCommand;
 
 typedef struct {
-    size_t command_start;
-    size_t command_count;
-    int background;
+  size_t command_start;
+  size_t command_count;
+  int background;
 } ParsedPipeline;
 
-enum quote_state {
-  OUTSIDE,
-  INSIDE
+typedef struct {
+  pid_t pgid;
+  pid_t pids[MAX_PIPE_LIMIT];
+  int pid_count;
+} Launch;
+
+enum JobState {
+  JOB_RUNNING,
+  JOB_STOPPED,
+  JOB_DONE
 };
+
+typedef struct {
+  int job_id;
+  int pid_count;
+  int live_count;
+  int notified;
+  pid_t pgid;
+  pid_t pids[MAX_PIPE_LIMIT];
+  enum JobState state;
+  char *command;
+} Job;
+
+typedef struct {
+  int count;
+  int next_job_id;
+  Job jobs[MAX_JOBS_LIMIT];
+} JobList;
 
 enum HistoryAction {
   HISTORY_DISPLAY,
@@ -109,30 +134,40 @@ static int emit_token(Token tokens[], size_t capacity, size_t *count, TokenType 
 static int append_character(char buffer[], size_t *length, char c);
 int tokenize(const char *input, Token tokens[], size_t capacity);
 void initialize_command(ParsedCommand *command);
-static int dispatch_pipeline(ParsedCommand commands[], const ParsedPipeline *pipeline, int *history_pending_counter);
+static int dispatch_pipeline(ParsedCommand commands[], const ParsedPipeline *pipeline, int *history_pending_counterm, JobList *jobs_list);
+char *join_command_text(ParsedCommand commands[], size_t count);
+int add_job (Launch *pid_list, JobList *jobs_list, char* command);
+int reap_job(JobList *jobs_list);
+void update_job_states(JobList *jobs_list); 
+void remove_job_at(JobList *jobs_list, int index);
+void remove_done_jobs(JobList *jobs_list);
+void report_done_jobs(JobList *jobs_list);
 static int restore_standard_fds(int saved[3]);
 int parse_token(const Token tokens[], size_t token_count, ParsedCommand commands[], size_t command_capacity, ParsedPipeline piplines[], size_t pipeline_capacity);
-int execute_command(ParsedCommand command, int *history_pending_counter);
+int execute_command(ParsedCommand command, int *history_pending_counter, int in_child, JobList *jobs_list);
 static int is_first_command(int start);
 char **shell_completion(const char *input, int start, int end);
 char* dir_discovery();
-static void free_candidates(char **items, size_t count);
-static int add_candidates(char ***items, size_t *count, size_t *capacity, const char *name);
+static void free_commands(char **items, size_t count);
+static int add_commands(char ***items, size_t *count, size_t *capacity, const char *name);
 char *command_generator(const char *input, int state);
 void echo_builtin(int argc, char *argv[]);
 void type_builtin(const char *cmd);
 void pwd_builtin();
 void cd_builtin(const char *path);
-void jobs_builtin();
+void jobs_builtin(JobList *jobs_list, char* job_id);
+char *get_job_state(enum JobState job_state);
 void history_builtin(enum HistoryAction action, int num_of_entries, const char *history_file, int *history_pending_counter);
 char* search_path(const char *full_path);
 void print_command_location(const char *cmd);
-void run_program(char *argv[]);
+int run_program(char *argv[]);
+void exec_external(char *argv[]);
 int std_redirection(enum redirection_mode stdout_redirect_mode, 
                     enum redirection_mode stderr_redirect_mode, 
                     const char *stdout_output_file, 
                     const char *stderr_output_file);
-int pipeline_executor(ParsedCommand commands[], size_t command_capacity, int *history_pending_counter);
+int launch_pipeline(ParsedCommand commands[], size_t command_capacity, int *history_pending_counter, Launch *pid_list, JobList *jobs_list);
+int wait_pipeline(Launch *pid_list);
 
 int main(void) {
   char *history_env_path = NULL;
@@ -148,8 +183,17 @@ int main(void) {
   if (history_env_path != NULL) {
     read_history(history_env_path);
   }
+
+  JobList jobs_list = (JobList) {
+    .count = 0,
+    .next_job_id = 1
+  };
   
   while (!stop_shell) {
+    if (reap_job(&jobs_list) == -1) {
+      fprintf(stderr, "jobs: faile to reap job\n");
+      break;
+    }
     char *input = readline("$ ");
 
     if (input == NULL) {
@@ -219,7 +263,7 @@ int main(void) {
           break;
         }
 
-        int executed_state = dispatch_pipeline(commands, &pipelines[p], &history_pending_counter);
+        int executed_state = dispatch_pipeline(commands, &pipelines[p], &history_pending_counter, &jobs_list);
         fflush(NULL);
 
         if (restore_standard_fds(saved) == -1) {
@@ -402,12 +446,11 @@ int tokenize (const char *input, Token tokens[], size_t capacity) {
     }
 
     if (c == '\'' || c == '"') {
-            quote = c;
-            started = 1;
-            protected_word = 1;
-            continue;
+      quote = c;
+      started = 1;
+      protected_word = 1;
+      continue;
     }
-
 
     if (c == ' ' || c == '\t' || c == '\n') {
       if (started) {
@@ -494,8 +537,8 @@ fail:
 void initialize_command(ParsedCommand *command) {
   command->argc = 0;
   command->argv[0] = NULL;
-  command->stdout_mode = UNDEFINE;
-  command->stderr_mode = UNDEFINE;
+  command->stdout_mode = REDIRECT_UNDEFINE;
+  command->stderr_mode = REDIRECT_UNDEFINE;
   command->stdout_output_file = NULL;
   command->stderr_output_file = NULL;
 }
@@ -557,13 +600,13 @@ int parse_token(const Token tokens[], size_t token_count, ParsedCommand commands
     switch(token->type) {
       case TOKEN_STDOUT_REDIRECT:
       case TOKEN_STDOUT_APPEND:
-        command->stdout_mode = token->type == TOKEN_STDOUT_APPEND ? APPEND : OVERWRITE;
+        command->stdout_mode = token->type == TOKEN_STDOUT_APPEND ? REDIRECT_APPEND : REDIRECT_OVERWRITE;
         expecting_file = 1;
         break;
       
       case TOKEN_STDERR_REDIRECT:
       case TOKEN_STDERR_APPEND:
-        command->stdout_mode = token->type == TOKEN_STDERR_APPEND ? APPEND : OVERWRITE;
+        command->stdout_mode = token->type == TOKEN_STDERR_APPEND ? REDIRECT_APPEND : REDIRECT_OVERWRITE;
         expecting_file = 2;
         break;
 
@@ -649,20 +692,138 @@ int parse_token(const Token tokens[], size_t token_count, ParsedCommand commands
 
 }
 
-static int dispatch_pipeline(ParsedCommand commands[], const ParsedPipeline *pipeline, int *history_pending_counter) {
+static int dispatch_pipeline(ParsedCommand commands[], const ParsedPipeline *pipeline, int *history_pending_counter, JobList *jobs_list) {
   ParsedCommand *first = &commands[pipeline->command_start];
 
   if (pipeline->background) {
-    fprintf(stderr, "background execution is parsed but hte job launcher is not connected yet\n");
-    return -1;
+    Launch launcher;
+    char *command_text = join_command_text(first, pipeline->command_count);
+    if(command_text == NULL) {
+      return -1;
+    }
+    if (launch_pipeline(first, pipeline->command_count, history_pending_counter, &launcher, jobs_list) == -1) {
+      free(command_text);
+      return -1;
+    }
+    if (add_job(&launcher, jobs_list, command_text) == -1) {
+      free(command_text);
+      return -1;
+    }
+    return 0;
   }
 
   if (pipeline->command_count > 1) {
-    return pipeline_executor(first, pipeline->command_count, history_pending_counter);
+    Launch launcher;
+    launch_pipeline(first, pipeline->command_count, history_pending_counter, &launcher, jobs_list);
+    return wait_pipeline(&launcher);
   }
 
-  return execute_command(first[0], history_pending_counter);
+  return execute_command(first[0], history_pending_counter, 0, jobs_list); 
+}
+
+char *join_command_text(ParsedCommand commands[], size_t cmd_count) {
+  size_t cap = 1;
+  for (size_t i = 0; i < cmd_count; i++) {
+    for (char **arg = commands[i].argv; *arg; arg++) {
+      cap += strlen(*arg) + 1;
+    }
+    cap += 3;
+  }
+  char *command_text = malloc(cap);
+  if (!command_text) return NULL;
+  command_text[0] = '\0';
+  for (size_t i = 0; i < cmd_count; i++) {
+    if (i) {
+      strcat(command_text, "| ");
+    }
+    for (char **arg = commands[i].argv; *arg; arg++) {
+      strcat(command_text, *arg);
+      strcat(command_text, " ");
+    }
+  }
+  return command_text;
+}
+
+int add_job (Launch *pid_list, JobList *jobs_list, char *command) {
+
+  if (jobs_list->count == MAX_JOBS_LIMIT) {
+    fprintf(stderr, "add_job: Exceed jobs limit\n");
+    return -1;
+  }
+
+  Job newJob = (Job) {
+    .job_id = jobs_list->next_job_id,
+    .pid_count = pid_list->pid_count,
+    .live_count = pid_list->pid_count,
+    .notified = 0,
+    .pgid = pid_list->pgid,
+    .state = JOB_RUNNING,
+  };
+
+  newJob.command = command;
+
+  for(size_t i = 0; i < (size_t)pid_list->pid_count; i++) {
+    newJob.pids[i] = pid_list->pids[i];
+  }
+
+  jobs_list->jobs[jobs_list->count] = newJob;
+  jobs_list->count++;
+  jobs_list->next_job_id++;
+
+  printf("[%d] %d\n", newJob.job_id, newJob.pgid);
   
+  return 0;
+}
+
+int reap_job (JobList *jobs_list) {
+  update_job_states(jobs_list);
+  remove_done_jobs(jobs_list);
+  report_done_jobs(jobs_list);
+  return 0;
+}
+
+void update_job_states(JobList *jobs_list) {
+  int status;
+  pid_t pid;
+
+  while((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+    for (int i = 0; i < jobs_list->count; i++) {
+      Job *job = &jobs_list->jobs[i];
+      for (int j = 0; j < job->pid_count; j++) {
+        job->pids[j] = 0;
+        job->live_count--;
+        if (job->live_count == 0) job->state = JOB_DONE;
+        goto next_child;
+      }
+    }
+  }
+  next_child:;
+}
+
+void remove_job_at(JobList *jobs_list, int index) {
+  free(jobs_list->jobs[index].command);
+  memmove(&jobs_list->jobs[index], &jobs_list->jobs[index + 1],
+          (jobs_list->count - index - 1) * sizeof(Job));
+  jobs_list->count--;
+}
+
+void remove_done_jobs(JobList *jobs_list) {
+  for (int i = 0; i < jobs_list->count; ) {
+    if (jobs_list->jobs[i].state == JOB_DONE) remove_job_at(jobs_list, i);
+    else i++;
+  }
+}
+
+void report_done_jobs(JobList *jobs_list) {
+  for (int i = 0; i < jobs_list->count; ) {
+    Job *job = &jobs_list->jobs[i];
+    if (job->state == JOB_DONE) {
+      printf("[%d]  Done                 %s\n", job->job_id, job->command);
+      remove_job_at(jobs_list, i);
+    } else {
+      i++;
+    }
+  }
 }
 
 static int restore_standard_fds(int saved[3]) {
@@ -691,7 +852,8 @@ static int restore_standard_fds(int saved[3]) {
   return result;
 }
 
-int execute_command(ParsedCommand command, int *history_pending_counter) {
+
+int execute_command(ParsedCommand command, int *history_pending_counter, int in_child, JobList *jobs_list) {
   if (command.stdout_output_file != NULL || command.stderr_output_file != NULL) {
     std_redirection(command.stdout_mode, command.stderr_mode, command.stdout_output_file, command.stderr_output_file);
   }
@@ -708,18 +870,22 @@ int execute_command(ParsedCommand command, int *history_pending_counter) {
     } 
   }
   else if (strncmp(command.argv[0], "jobs" , 4) == 0 && strlen(command.argv[0]) == 4) {
-    if (command.argc != 1) {
-      jobs_builtin();
-    } 
+    if (command.argc == 1) {
+      jobs_builtin(jobs_list, NULL);
+    }
+
+    if (command.argc == 2) {
+      jobs_builtin(jobs_list, command.argv[1]);
+    }
   }
   else if (strncmp(command.argv[0], "fg" , 2) == 0 && strlen(command.argv[0]) == 2) {
-    jobs_builtin();
+    jobs_builtin(jobs_list, NULL);
   }
   else if (strncmp(command.argv[0], "bg" , 2) == 0 && strlen(command.argv[0]) == 2) {
-    jobs_builtin();
+    jobs_builtin(jobs_list, NULL);
   }
   else if (strncmp(command.argv[0], "kill" , 4) == 0 && strlen(command.argv[0]) == 4) {
-    jobs_builtin();
+    jobs_builtin(jobs_list, NULL);
   }
   else if (strncmp(command.argv[0], "pwd", 3) == 0 && strlen(command.argv[0]) == 3) {
     pwd_builtin();
@@ -799,9 +965,52 @@ int execute_command(ParsedCommand command, int *history_pending_counter) {
 
   }
   else {
-    run_program(command.argv);
+    if (in_child) {
+      exec_external(command.argv);
+    }
+    else{
+      run_program(command.argv);
+    }
   }
   return 0;
+}
+
+int run_program(char *argv[]) {
+  pid_t pid = fork();
+  
+  if (pid == -1) {
+    perror("fork");
+    return -1;
+  }
+
+  if (pid == 0) {
+    exec_external(argv);
+  }
+
+  int status;
+
+  if (waitpid(pid, &status, 0) == -1) {
+    perror("waitpid");
+    return -1;
+  }
+
+  return 0;
+}
+
+void exec_external(char *argv[]) {
+  char *full_path = search_path(argv[0]);
+  if (full_path == NULL) {
+    fprintf(stderr, "%s: not found\n", argv[0]);
+    _exit(EXIT_FAILURE);
+  }
+
+  if (execv(full_path, argv) == -1) {
+    free(full_path);
+    perror("execv failed");
+    _exit(EXIT_FAILURE);
+  }
+  free(full_path);
+  _exit(EXIT_SUCCESS);
 }
 
 static int is_first_command(int start) {
@@ -841,7 +1050,7 @@ char* dir_discovery() {
   return strdup(path);
 }
 
-static void free_candidates(char **items, size_t count) {
+static void free_commands(char **items, size_t count) {
   for(size_t i = 0; i < count; i++) {
     free(items[i]);
   }
@@ -849,7 +1058,7 @@ static void free_candidates(char **items, size_t count) {
   free(items);
 }
 
-static int add_candidates(char ***items, size_t *count, size_t *capacity, const char *name) {
+static int add_commands(char ***items, size_t *count, size_t *capacity, const char *name) {
   for(size_t i = 0; i < *count; i++) {
     if(strcmp((*items)[i], name) == 0 ) {
       return 0;
@@ -897,7 +1106,7 @@ char *command_generator(const char *input, int state) {
     DIR *current_dir = NULL;
     size_t input_len = strlen(input);
 
-    free_candidates(candidates, candidate_count);
+    free_commands(candidates, candidate_count);
     candidates = NULL;
     candidate_count = 0;
     candidate_capacity = 0;
@@ -907,7 +1116,7 @@ char *command_generator(const char *input, int state) {
       const char *name = builtin_commands[i];
 
       if(strncmp(name, input, input_len) == 0) {
-        if(add_candidates(&candidates, &candidate_count, &candidate_capacity, name) == -1) {
+        if(add_commands(&candidates, &candidate_count, &candidate_capacity, name) == -1) {
           goto build_failed;
         }
       }
@@ -966,7 +1175,7 @@ char *command_generator(const char *input, int state) {
         free(full_path);
         
         if(is_executable) {
-          if (add_candidates(&candidates,
+          if (add_commands(&candidates,
                             &candidate_count,
                             &candidate_capacity,
                             name) == -1) {
@@ -989,7 +1198,7 @@ build_failed:
     }
 
     free(env_path);
-    free_candidates(candidates, candidate_count);
+    free_commands(candidates, candidate_count);
 
     candidates = NULL;
     candidate_count = 0;
@@ -1014,7 +1223,7 @@ build_complete:
     fprintf(stderr, "Falied to allocate completion match.\n");
   }
 
-  free_candidates(candidates, candidate_count);
+  free_commands(candidates, candidate_count);
 
   candidates = NULL;
   candidate_count = 0;
@@ -1119,8 +1328,33 @@ void cd_builtin(const char *path) {
   free(cd_path);
 }
 
-void jobs_builtin() {
-  printf("this is jobs builtin.\n");
+void jobs_builtin(JobList *jobs_list, char* job_id) {
+  (void)job_id;
+  update_job_states(jobs_list);
+
+  int job_count = jobs_list->count;
+  for (int i = 0; i < job_count; i++) {
+    Job *j = &jobs_list->jobs[i];
+    char mark = (i == job_count - 1) ? '+' : (i == job_count - 2) ? '-' : ' ';
+    printf("[%d]%c %-24s %s\n", j->job_id, mark,
+          get_job_state(j->state), j->command);
+  }
+  remove_done_jobs(jobs_list);
+}
+
+char *get_job_state(enum JobState job_state) {
+  char *current_state;
+  if (job_state == JOB_RUNNING) {
+    current_state = "Running";
+  }
+  else if (job_state == JOB_STOPPED) {
+    current_state = "Stopped";
+  }
+  else {
+    current_state = "Done";
+  }
+
+  return current_state;
 }
 
 void history_builtin(enum HistoryAction action, int num_of_entries, const char *history_file, int *history_pending_counter) {
@@ -1225,42 +1459,11 @@ void print_command_location(const char *cmd) {
   }
 }
 
-void run_program(char *argv[]) {
-  char *full_path = search_path(argv[0]);
-  if (full_path == NULL) {
-    printf("%s: not found\n", argv[0]);
-    return;
-  }
-  
-  pid_t pid = fork();
-  
-  if (pid < 0) {
-    perror("fork failed");
-    free(full_path);
-    return;
-  }
-
-  if (pid == 0) {
-    if (execv(full_path, argv) == -1) {
-      free(full_path);
-      perror("execv failed");
-      exit(EXIT_FAILURE);
-    }
-    free(full_path);
-    exit(EXIT_SUCCESS);
-  } else {
-    int status;
-    waitpid(pid, &status, 0);
-    free(full_path);
-  }
-  
-}
-
 int std_redirection(enum redirection_mode stdout_redirect_mode, enum redirection_mode stderr_redirect_mode, const char *stdout_output_file, const char *stderr_output_file) {
   int stdout_output_file_fd, stderr_output_file_fd;
 
   if (stdout_output_file != NULL) {
-    if (stdout_redirect_mode == OVERWRITE) {
+    if (stdout_redirect_mode == REDIRECT_OVERWRITE) {
       if ( (stdout_output_file_fd = open (stdout_output_file, O_WRONLY | O_CREAT | O_TRUNC, 0664)) == -1) {
         fprintf(stderr, "Failed to open file.\n");
         return -1;
@@ -1281,7 +1484,7 @@ int std_redirection(enum redirection_mode stdout_redirect_mode, enum redirection
   }
 
   if (stderr_output_file != NULL) {
-    if(stderr_redirect_mode == OVERWRITE) {
+    if(stderr_redirect_mode == REDIRECT_OVERWRITE) {
       if ( (stderr_output_file_fd = open (stderr_output_file, O_WRONLY | O_CREAT | O_TRUNC, 0664)) == -1) {
         fprintf(stderr, "Failed to open file.\n");
         return -1;
@@ -1305,143 +1508,84 @@ int std_redirection(enum redirection_mode stdout_redirect_mode, enum redirection
   return 0;
 }
 
-int pipeline_executor(ParsedCommand commands[], size_t command_count, int *history_pending_counter) {
+int launch_pipeline(ParsedCommand commands[], size_t command_count, int *history_pending_counter, Launch *pid_list, JobList *jobs_list) {
+  int prev_read = -1;
+  pid_list->pgid = 0;
+  pid_list->pid_count = 0;
+
+  for (size_t i = 0; i < command_count; i++){
+    int pipe_fd[2] = {-1, -1};
+    int has_next = (i + 1 < command_count);
+
+    if (has_next && pipe(pipe_fd) == -1) {
+      perror("pipe");
+      goto fail;
+    }
+
+    pid_t pid = fork();
+    if (pid == -1) {
+      perror("fork");
+      if (has_next) {
+        close(pipe_fd[0]);
+        close(pipe_fd[1]);
+      }
+      goto fail;
+    }
+
+    if (pid == 0) {
+      pid_t group_pid = (i == 0) ? 0 : pid_list->pgid;
+      if(setpgid(0, group_pid) == -1) {
+        perror("setpgid");
+        _exit(EXIT_FAILURE);
+      }
+
+      if (prev_read != -1) {
+        if (dup2(prev_read, STDIN_FILENO) == -1) _exit(EXIT_FAILURE);
+        close(prev_read);
+      }
+      if (has_next) {
+        close(pipe_fd[0]);
+        if (dup2(pipe_fd[1], STDOUT_FILENO) == -1) _exit(EXIT_FAILURE);
+        close(pipe_fd[1]);
+      }
+      int state = execute_command(commands[i], history_pending_counter, 1, jobs_list);
+      _exit(state == -1 ? EXIT_FAILURE : EXIT_SUCCESS);
+    }
+
+    if (i == 0) pid_list->pgid = pid;
+
+    if (setpgid(pid, pid_list->pgid) == -1 && errno != EACCES) {
+      perror("setpgid parent");
+    }
+    pid_list->pids[pid_list->pid_count++] = pid;
+
+    if (prev_read != -1) close(prev_read);
+      if (has_next) {
+        close(pipe_fd[1]);
+        prev_read = pipe_fd[0];
+      } 
+      else {
+        prev_read = -1;
+      }
+    }
+    return 0;
+
+  fail:
+    if (prev_read != -1) close(prev_read);
+    return -1;
+}
+
+int wait_pipeline(Launch *pid_list) {
   int child_status;
-  int prev_pipe_read = 0;
   int exit_code = 0;
-  int pipe_fd[2];
 
-  pid_t pipelind_pgid = 0;  
-  pid_t commands_pid[command_count];
-
-  for(size_t i = 0; i < command_count; i++) {
-  
-    if (i == 0) {
-      if(pipe(pipe_fd) == -1) {
-        perror("pipe");
-        return -1;
-      }
-      
-      commands_pid[i] = fork();
-      if (commands_pid[i] == -1){
-        perror("fork");
-        return -1;
-      }
-
-      if (commands_pid[i] == 0) {
-        if(setpgid(0, 0) == -1) {
-          perror("setpgid child");
-          _exit(EXIT_FAILURE);
-        }
-
-        close(pipe_fd[0]);
-        if (dup2(pipe_fd[1], STDOUT_FILENO) == -1) {
-          fprintf(stderr, "Failed to duplicate.\n");
-          _exit(1);
-        }
-        close(pipe_fd[1]);
-
-        int executed_state = execute_command(commands[i], history_pending_counter);
-        exit(executed_state == -1 ? EXIT_FAILURE : EXIT_SUCCESS);
-      }
-      else {
-        pipelind_pgid = commands_pid[i];
-        if(setpgid(commands_pid[i], pipelind_pgid) == -1){
-          perror("setpgid parent");
-        }
-      }
-      close(pipe_fd[1]);
-      prev_pipe_read = pipe_fd[0];
-    }
-    else if (i == command_count - 1) {
-      commands_pid[i] = fork();
-      if (commands_pid[i] == -1){
-        perror("fork");
-        return -1;
-      }
-
-      if (commands_pid[i] == 0) {
-        if(setpgid(0, pipelind_pgid) == -1) {
-          perror("setpgid child");
-          _exit(EXIT_FAILURE);
-        }
-
-        close(pipe_fd[1]);
-        if (dup2(pipe_fd[0], STDIN_FILENO) == -1) {
-          fprintf(stderr, "Failed to duplicate.\n");
-          _exit(1);
-        }
-        close(pipe_fd[0]);
-
-        int executed_state = execute_command(commands[i], history_pending_counter);
-        exit(executed_state == -1 ? EXIT_FAILURE : EXIT_SUCCESS);
-      }
-      else {
-        if(setpgid(commands_pid[i], pipelind_pgid) == -1){
-          perror("setpgid parent");
-        }
-      }
-    }
-    else {
-      
-      if(pipe(pipe_fd) == -1) {
-        perror("pipe");
-        return -1;
-      }
-      
-      commands_pid[i] = fork();
-      if (commands_pid[i] == -1){
-        perror("fork");
-        return -1;
-      }
-      
-
-      if (commands_pid[i] == 0) {
-        if(setpgid(0, pipelind_pgid) == -1) {
-          perror("setpgid child");
-          _exit(EXIT_FAILURE);
-        }
-
-        if (dup2(prev_pipe_read, STDIN_FILENO) == -1) {
-          fprintf(stderr, "Failed to duplicate.\n");
-          _exit(1);
-        }
-        close(prev_pipe_read);
-
-        close(pipe_fd[0]);
-        if (dup2(pipe_fd[1], STDOUT_FILENO) == -1) {
-          fprintf(stderr, "Failed to duplicate.\n");
-          _exit(1);
-        }
-        close(pipe_fd[1]);
-        
-        
-        int executed_state = execute_command(commands[i], history_pending_counter);
-        exit(executed_state == -1 ? EXIT_FAILURE : EXIT_SUCCESS); 
-      }
-      else {
-        if(setpgid(commands_pid[i], pipelind_pgid) == -1){
-          perror("setpgid parent");
-        }
-      }
-
-      close(pipe_fd[1]);
-      close(prev_pipe_read);
-      prev_pipe_read = pipe_fd[0];
-      
-    }
-  }
-
-  close(pipe_fd[0]);
-  close(pipe_fd[1]);
-
-  for(size_t i = 0; i < command_count; i++) {
-    if( waitpid(commands_pid[i], &child_status, 0) == -1 ) {
+  for(size_t i = 0; i < (size_t)pid_list->pid_count; i++) {
+    if( waitpid(pid_list->pids[i], &child_status, 0) == -1 ) {
       exit_code = -1;
       perror("waitpid failed");
       continue;
     }
   }
-
+  
   return exit_code;
 }
