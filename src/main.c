@@ -34,9 +34,7 @@ typedef enum {
   BUILTIN_CD,
   BUILTIN_HISTORY,
   BUILTIN_JOBS,
-  BUILTIN_FG,
-  BUILTIN_BG,
-  BUILTIN_KILL,
+  BUILTIN_COMPLETE,
   BUILTIN_UNKNOWN
 } Builtin;
 
@@ -121,9 +119,7 @@ static const char *builtin_commands[] = {
   "type",
   "history",
   "jobs",
-  "fg",
-  "bg",
-  "kill",
+  "complete",
   NULL
 };
 
@@ -136,6 +132,7 @@ int tokenize(const char *input, Token tokens[], size_t capacity);
 void initialize_command(ParsedCommand *command);
 static int dispatch_pipeline(ParsedCommand commands[], const ParsedPipeline *pipeline, int *history_pending_counterm, JobList *jobs_list);
 char *join_command_text(ParsedCommand commands[], size_t count);
+void report_added_job(int job_id, pid_t pgid);
 int add_job (Launch *pid_list, JobList *jobs_list, char* command);
 int reap_job(JobList *jobs_list);
 void update_job_states(JobList *jobs_list); 
@@ -155,7 +152,8 @@ void echo_builtin(int argc, char *argv[]);
 void type_builtin(const char *cmd);
 void pwd_builtin();
 void cd_builtin(const char *path);
-void jobs_builtin(JobList *jobs_list, char* job_id);
+void jobs_builtin(JobList *jobs_list);
+void complete_builtin();
 char *get_job_state(enum JobState job_state);
 void history_builtin(enum HistoryAction action, int num_of_entries, const char *history_file, int *history_pending_counter);
 char* search_path(const char *full_path);
@@ -722,23 +720,27 @@ static int dispatch_pipeline(ParsedCommand commands[], const ParsedPipeline *pip
 }
 
 char *join_command_text(ParsedCommand commands[], size_t cmd_count) {
-  size_t cap = 1;
+  size_t capacity = 1;
   for (size_t i = 0; i < cmd_count; i++) {
-    for (char **arg = commands[i].argv; *arg; arg++) {
-      cap += strlen(*arg) + 1;
+    for (char **arg_ptr = commands[i].argv; *arg_ptr; arg_ptr++ ) {
+      capacity += strlen(*arg_ptr) + 1;
     }
-    cap += 3;
+    capacity += 3;
   }
-  char *command_text = malloc(cap);
-  if (!command_text) return NULL;
+
+  char* command_text = malloc(capacity);
+  if(!command_text) {
+    return NULL;
+  }
+
   command_text[0] = '\0';
   for (size_t i = 0; i < cmd_count; i++) {
-    if (i) {
-      strcat(command_text, "| ");
+    if (i > 0) {
+      command_text = strcat(command_text, "| ");
     }
-    for (char **arg = commands[i].argv; *arg; arg++) {
-      strcat(command_text, *arg);
-      strcat(command_text, " ");
+    for (char **arg_ptr = commands[i].argv; *arg_ptr; arg_ptr++) {
+      command_text = strcat(command_text, *arg_ptr);
+      command_text = strcat(command_text, " ");
     }
   }
   return command_text;
@@ -749,6 +751,10 @@ int add_job (Launch *pid_list, JobList *jobs_list, char *command) {
   if (jobs_list->count == MAX_JOBS_LIMIT) {
     fprintf(stderr, "add_job: Exceed jobs limit\n");
     return -1;
+  }
+
+  if(jobs_list->count == 0) {
+    jobs_list->next_job_id = 1;
   }
 
   Job newJob = (Job) {
@@ -770,30 +776,36 @@ int add_job (Launch *pid_list, JobList *jobs_list, char *command) {
   jobs_list->count++;
   jobs_list->next_job_id++;
 
-  printf("[%d] %d\n", newJob.job_id, newJob.pgid);
-  
+  report_added_job(newJob.job_id, newJob.pgid);
+   
   return 0;
+}
+
+void report_added_job(int job_id, pid_t pgid) {
+  printf("[%d] %d\n", job_id, pgid);
 }
 
 int reap_job (JobList *jobs_list) {
   update_job_states(jobs_list);
-  remove_done_jobs(jobs_list);
   report_done_jobs(jobs_list);
+
   return 0;
 }
 
 void update_job_states(JobList *jobs_list) {
-  int status;
   pid_t pid;
+  int status;
 
   while((pid = waitpid(-1, &status, WNOHANG)) > 0) {
-    for (int i = 0; i < jobs_list->count; i++) {
+    for (int i = 0; i < jobs_list->count; i ++) {
       Job *job = &jobs_list->jobs[i];
       for (int j = 0; j < job->pid_count; j++) {
-        job->pids[j] = 0;
-        job->live_count--;
-        if (job->live_count == 0) job->state = JOB_DONE;
-        goto next_child;
+        if( pid == job->pids[j]) {
+          job->pids[j] = 0;
+          job->live_count--;
+          if (job->live_count == 0) job->state = JOB_DONE;
+          goto next_child;
+        }
       }
     }
   }
@@ -802,26 +814,27 @@ void update_job_states(JobList *jobs_list) {
 
 void remove_job_at(JobList *jobs_list, int index) {
   free(jobs_list->jobs[index].command);
-  memmove(&jobs_list->jobs[index], &jobs_list->jobs[index + 1],
-          (jobs_list->count - index - 1) * sizeof(Job));
+  memmove(&jobs_list->jobs[index], &jobs_list->jobs[index+1], (jobs_list->count - index - 1) * sizeof(Job));
   jobs_list->count--;
+  if (jobs_list->count == index) {
+    jobs_list->next_job_id--;
+  }
 }
 
 void remove_done_jobs(JobList *jobs_list) {
-  for (int i = 0; i < jobs_list->count; ) {
-    if (jobs_list->jobs[i].state == JOB_DONE) remove_job_at(jobs_list, i);
-    else i++;
+  for (int i = 0; i < jobs_list->count; i++) {
+    if (jobs_list->jobs[i].state == JOB_DONE) {
+      remove_job_at(jobs_list, i);
+    }
   }
 }
 
 void report_done_jobs(JobList *jobs_list) {
-  for (int i = 0; i < jobs_list->count; ) {
-    Job *job = &jobs_list->jobs[i];
-    if (job->state == JOB_DONE) {
-      printf("[%d]  Done                 %s\n", job->job_id, job->command);
+  for (int i = 0; i < jobs_list->count; i++) {
+    if (jobs_list->jobs[i].state == JOB_DONE) {
+      char mark = (i == jobs_list->count - 1) ? '+' : (i == jobs_list->count - 2) ? '-' : ' ';
+      printf("[%d]%c  Done                 %s\n", jobs_list->jobs[i].job_id, mark, jobs_list->jobs[i].command);
       remove_job_at(jobs_list, i);
-    } else {
-      i++;
     }
   }
 }
@@ -870,22 +883,10 @@ int execute_command(ParsedCommand command, int *history_pending_counter, int in_
     } 
   }
   else if (strncmp(command.argv[0], "jobs" , 4) == 0 && strlen(command.argv[0]) == 4) {
-    if (command.argc == 1) {
-      jobs_builtin(jobs_list, NULL);
-    }
-
-    if (command.argc == 2) {
-      jobs_builtin(jobs_list, command.argv[1]);
-    }
+    jobs_builtin(jobs_list);
   }
-  else if (strncmp(command.argv[0], "fg" , 2) == 0 && strlen(command.argv[0]) == 2) {
-    jobs_builtin(jobs_list, NULL);
-  }
-  else if (strncmp(command.argv[0], "bg" , 2) == 0 && strlen(command.argv[0]) == 2) {
-    jobs_builtin(jobs_list, NULL);
-  }
-  else if (strncmp(command.argv[0], "kill" , 4) == 0 && strlen(command.argv[0]) == 4) {
-    jobs_builtin(jobs_list, NULL);
+  else if (strncmp(command.argv[0], "complete" , 8) == 0 && strlen(command.argv[0]) == 8) {
+    complete_builtin();
   }
   else if (strncmp(command.argv[0], "pwd", 3) == 0 && strlen(command.argv[0]) == 3) {
     pwd_builtin();
@@ -1241,9 +1242,7 @@ Builtin type_command(const char *cmd) {
   if (strncmp(cmd, "cd", 2) == 0 && strlen(cmd) == 2) return BUILTIN_CD;
   if (strncmp(cmd, "history", 7) == 0 && strlen(cmd) == 7) return BUILTIN_HISTORY;
   if (strncmp(cmd, "jobs", 4) == 0 && strlen(cmd) == 4) return BUILTIN_JOBS;
-  if (strncmp(cmd, "bg", 2) == 0 && strlen(cmd) == 2) return BUILTIN_BG;
-  if (strncmp(cmd, "fg", 2) == 0 && strlen(cmd) == 2) return BUILTIN_FG;
-  if (strncmp(cmd, "kill", 4) == 0 && strlen(cmd) == 4) return BUILTIN_KILL;
+  if (strncmp(cmd, "complete", 8) == 0 && strlen(cmd) == 8) return BUILTIN_COMPLETE;
   return BUILTIN_UNKNOWN;
 }
 
@@ -1266,9 +1265,7 @@ void type_builtin(const char *cmd) {
     case BUILTIN_CD:
     case BUILTIN_HISTORY:
     case BUILTIN_JOBS:
-    case BUILTIN_BG:
-    case BUILTIN_FG:
-    case BUILTIN_KILL:
+    case BUILTIN_COMPLETE:
       printf("%s is a shell builtin\n", cmd);
       break;
     case BUILTIN_UNKNOWN:
@@ -1328,18 +1325,22 @@ void cd_builtin(const char *path) {
   free(cd_path);
 }
 
-void jobs_builtin(JobList *jobs_list, char* job_id) {
-  (void)job_id;
+void jobs_builtin(JobList *jobs_list) {
   update_job_states(jobs_list);
 
   int job_count = jobs_list->count;
   for (int i = 0; i < job_count; i++) {
-    Job *j = &jobs_list->jobs[i];
+    Job *job = &jobs_list->jobs[i];
     char mark = (i == job_count - 1) ? '+' : (i == job_count - 2) ? '-' : ' ';
-    printf("[%d]%c %-24s %s\n", j->job_id, mark,
-          get_job_state(j->state), j->command);
+    printf("[%d]%c %-24s %s\n", job->job_id, mark,
+          get_job_state(job->state), job->command);
   }
   remove_done_jobs(jobs_list);
+}
+
+void complete_builtin() {
+  int i = 0;
+  i += 1;
 }
 
 char *get_job_state(enum JobState job_state) {
