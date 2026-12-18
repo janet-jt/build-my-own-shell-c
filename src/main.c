@@ -19,6 +19,7 @@
 #define MAX_ARG_LEN 128
 #define MAX_PIPE_LIMIT 32
 #define MAX_JOBS_LIMIT 64
+#define MAX_COMPLETE_REGISTRY_LIMIT 64
 
 #define max(a, b) ({ \
     __typeof__(a) _a = (a); \
@@ -103,6 +104,23 @@ typedef struct {
   Job jobs[MAX_JOBS_LIMIT];
 } JobList;
 
+enum CompleteOptions {
+  COMPLETE_COMMAND,
+  COMPLETE_REMOVE,
+  COMPLETE_PRINT,
+};
+
+typedef struct {
+  char *command;
+  enum CompleteOptions optoin;
+  char *path;
+} CompleteRegistry;
+
+typedef struct {
+  int count;
+  CompleteRegistry registries[MAX_COMPLETE_REGISTRY_LIMIT];
+} CompleteRegistryList;
+
 enum HistoryAction {
   HISTORY_DISPLAY,
   HISTORY_CLEAR,
@@ -130,7 +148,7 @@ static int emit_token(Token tokens[], size_t capacity, size_t *count, TokenType 
 static int append_character(char buffer[], size_t *length, char c);
 int tokenize(const char *input, Token tokens[], size_t capacity);
 void initialize_command(ParsedCommand *command);
-static int dispatch_pipeline(ParsedCommand commands[], const ParsedPipeline *pipeline, int *history_pending_counterm, JobList *jobs_list);
+static int dispatch_pipeline(ParsedCommand commands[], const ParsedPipeline *pipeline, int *history_pending_counterm, JobList *jobs_list, CompleteRegistryList *complete_reg_list);
 char *join_command_text(ParsedCommand commands[], size_t count);
 void report_added_job(int job_id, pid_t pgid);
 int add_job (Launch *pid_list, JobList *jobs_list, char* command);
@@ -141,7 +159,7 @@ void remove_done_jobs(JobList *jobs_list);
 void report_done_jobs(JobList *jobs_list);
 static int restore_standard_fds(int saved[3]);
 int parse_token(const Token tokens[], size_t token_count, ParsedCommand commands[], size_t command_capacity, ParsedPipeline piplines[], size_t pipeline_capacity);
-int execute_command(ParsedCommand command, int *history_pending_counter, int in_child, JobList *jobs_list);
+int execute_command(ParsedCommand command, int *history_pending_counter, int in_child, JobList *jobs_list, CompleteRegistryList *complete_reg_list);
 static int is_first_command(int start);
 char **shell_completion(const char *input, int start, int end);
 char* dir_discovery();
@@ -153,7 +171,10 @@ void type_builtin(const char *cmd);
 void pwd_builtin();
 void cd_builtin(const char *path);
 void jobs_builtin(JobList *jobs_list);
-void complete_builtin();
+int add_commplete_registory(CompleteRegistryList *complete_reg_list, enum CompleteOptions option, char *reg_command, char *reg_path);
+void remove_commplete_registory(CompleteRegistryList *complete_reg_list, char *reg_command);
+void print_commplete_registory(CompleteRegistryList *complete_reg_list, char *reg_command);
+void complete_builtin(CompleteRegistryList *complete_reg_list, enum CompleteOptions option, char *reg_command, char *reg_path);
 char *get_job_state(enum JobState job_state);
 void history_builtin(enum HistoryAction action, int num_of_entries, const char *history_file, int *history_pending_counter);
 char* search_path(const char *full_path);
@@ -164,7 +185,7 @@ int std_redirection(enum redirection_mode stdout_redirect_mode,
                     enum redirection_mode stderr_redirect_mode, 
                     const char *stdout_output_file, 
                     const char *stderr_output_file);
-int launch_pipeline(ParsedCommand commands[], size_t command_capacity, int *history_pending_counter, Launch *pid_list, JobList *jobs_list);
+int launch_pipeline(ParsedCommand commands[], size_t command_capacity, int *history_pending_counter, Launch *pid_list, JobList *jobs_list, CompleteRegistryList *complete_reg_list);
 int wait_pipeline(Launch *pid_list);
 
 int main(void) {
@@ -186,6 +207,9 @@ int main(void) {
     .count = 0,
     .next_job_id = 1
   };
+
+  CompleteRegistryList complete_reg_list;
+  complete_reg_list.count = 0;
   
   while (!stop_shell) {
     if (reap_job(&jobs_list) == -1) {
@@ -261,7 +285,7 @@ int main(void) {
           break;
         }
 
-        int executed_state = dispatch_pipeline(commands, &pipelines[p], &history_pending_counter, &jobs_list);
+        int executed_state = dispatch_pipeline(commands, &pipelines[p], &history_pending_counter, &jobs_list, &complete_reg_list);
         fflush(NULL);
 
         if (restore_standard_fds(saved) == -1) {
@@ -690,7 +714,7 @@ int parse_token(const Token tokens[], size_t token_count, ParsedCommand commands
 
 }
 
-static int dispatch_pipeline(ParsedCommand commands[], const ParsedPipeline *pipeline, int *history_pending_counter, JobList *jobs_list) {
+static int dispatch_pipeline(ParsedCommand commands[], const ParsedPipeline *pipeline, int *history_pending_counter, JobList *jobs_list, CompleteRegistryList *complete_reg_list) {
   ParsedCommand *first = &commands[pipeline->command_start];
 
   if (pipeline->background) {
@@ -699,7 +723,7 @@ static int dispatch_pipeline(ParsedCommand commands[], const ParsedPipeline *pip
     if(command_text == NULL) {
       return -1;
     }
-    if (launch_pipeline(first, pipeline->command_count, history_pending_counter, &launcher, jobs_list) == -1) {
+    if (launch_pipeline(first, pipeline->command_count, history_pending_counter, &launcher, jobs_list, complete_reg_list) == -1) {
       free(command_text);
       return -1;
     }
@@ -712,11 +736,11 @@ static int dispatch_pipeline(ParsedCommand commands[], const ParsedPipeline *pip
 
   if (pipeline->command_count > 1) {
     Launch launcher;
-    launch_pipeline(first, pipeline->command_count, history_pending_counter, &launcher, jobs_list);
+    launch_pipeline(first, pipeline->command_count, history_pending_counter, &launcher, jobs_list, complete_reg_list);
     return wait_pipeline(&launcher);
   }
 
-  return execute_command(first[0], history_pending_counter, 0, jobs_list); 
+  return execute_command(first[0], history_pending_counter, 0, jobs_list, complete_reg_list); 
 }
 
 char *join_command_text(ParsedCommand commands[], size_t cmd_count) {
@@ -866,7 +890,7 @@ static int restore_standard_fds(int saved[3]) {
 }
 
 
-int execute_command(ParsedCommand command, int *history_pending_counter, int in_child, JobList *jobs_list) {
+int execute_command(ParsedCommand command, int *history_pending_counter, int in_child, JobList *jobs_list, CompleteRegistryList *complete_reg_list) {
   if (command.stdout_output_file != NULL || command.stderr_output_file != NULL) {
     std_redirection(command.stdout_mode, command.stderr_mode, command.stdout_output_file, command.stderr_output_file);
   }
@@ -886,7 +910,46 @@ int execute_command(ParsedCommand command, int *history_pending_counter, int in_
     jobs_builtin(jobs_list);
   }
   else if (strncmp(command.argv[0], "complete" , 8) == 0 && strlen(command.argv[0]) == 8) {
-    complete_builtin();
+    enum CompleteOptions option;
+    if (command.argc > 1) {
+      if (strncmp(command.argv[1], "-C" , 2) == 0 && strlen(command.argv[1]) == 2) {
+        if (command.argc == 4) {
+          option = COMPLETE_COMMAND;
+          complete_builtin(complete_reg_list, option, command.argv[3], command.argv[2]);
+        }
+        else {
+          fprintf(stderr, "complete: -C: option requires an argument\n");
+          return -1;
+        }
+      }
+      else if (strncmp(command.argv[1], "-r" , 2) == 0 && strlen(command.argv[1]) == 2) {
+        option = COMPLETE_REMOVE;
+        if (command.argc == 2) {
+          complete_builtin(complete_reg_list, option, NULL, NULL);
+        }
+        else {
+          complete_builtin(complete_reg_list, option, command.argv[2], NULL);
+        }
+      }
+      else if (strncmp(command.argv[1], "-p" , 2) == 0 && strlen(command.argv[1]) == 2) {
+        option = COMPLETE_PRINT;
+        if (command.argc == 2) {
+          complete_builtin(complete_reg_list, option, NULL, NULL);
+        }
+        else {
+          complete_builtin(complete_reg_list, option, command.argv[2], NULL);
+        }
+      }
+      else {
+        fprintf(stderr, "complete: unknown options\n");
+        return -1;
+      }
+    }
+    else {
+      option = COMPLETE_PRINT;
+      complete_builtin(complete_reg_list, option, command.argv[2], NULL);
+    }
+    
   }
   else if (strncmp(command.argv[0], "pwd", 3) == 0 && strlen(command.argv[0]) == 3) {
     pwd_builtin();
@@ -1338,9 +1401,65 @@ void jobs_builtin(JobList *jobs_list) {
   remove_done_jobs(jobs_list);
 }
 
-void complete_builtin() {
+int add_commplete_registory(CompleteRegistryList *complete_reg_list, enum CompleteOptions option, char *reg_command, char *reg_path) {
+  if(complete_reg_list->count == MAX_COMPLETE_REGISTRY_LIMIT) {
+    fprintf(stderr, "complete: Exceed complete registory limit\n");
+    return -1;
+  }
+
+  CompleteRegistry newReg = (CompleteRegistry) {
+    .command = reg_command,
+    .optoin = COMPLETE_COMMAND,
+    .path = reg_path,
+  };
+
+  complete_reg_list->count++;
+  complete_reg_list->registries[complete_reg_list->count] = newReg;
+
+  return 0;
+
+}
+
+void remove_commplete_registory(CompleteRegistryList *complete_reg_list, char *reg_command) {
   int i = 0;
   i += 1;
+}
+
+void print_commplete_registory(CompleteRegistryList *complete_reg_list, char *reg_command) {
+  CompleteRegistry current_reg;
+  if (reg_command == NULL) {
+    if (complete_reg_list->count > 0) {
+      for (int i = 1; i <= complete_reg_list->count; i++) {
+        current_reg = complete_reg_list->registries[i];
+        printf("complete -C %s %s\n", current_reg.path, current_reg.command);
+      }
+    }
+  }
+  else {
+    int found = 0;
+    for (int i = 1; i <= complete_reg_list->count; i++) {
+      current_reg = complete_reg_list->registries[i];
+      if (strcmp(reg_command, current_reg.command) == 0) {
+        printf("complete -C %s %s\n", current_reg.path, current_reg.command);
+        found = 1;
+      }
+    }
+    if(found == 0) {
+      printf("complete: %s: no completion specification\n", reg_command);
+    }
+  }
+}
+
+void complete_builtin(CompleteRegistryList *complete_reg_list, enum CompleteOptions option, char *reg_command, char *reg_path) {
+  if (option == COMPLETE_COMMAND) {
+    add_commplete_registory(complete_reg_list, option, reg_command, reg_path);
+  }
+  else if (option == COMPLETE_REMOVE) {
+    remove_commplete_registory(complete_reg_list, reg_command);
+  }
+  else {
+    print_commplete_registory(complete_reg_list, reg_command);
+  }
 }
 
 char *get_job_state(enum JobState job_state) {
@@ -1509,7 +1628,7 @@ int std_redirection(enum redirection_mode stdout_redirect_mode, enum redirection
   return 0;
 }
 
-int launch_pipeline(ParsedCommand commands[], size_t command_count, int *history_pending_counter, Launch *pid_list, JobList *jobs_list) {
+int launch_pipeline(ParsedCommand commands[], size_t command_count, int *history_pending_counter, Launch *pid_list, JobList *jobs_list, CompleteRegistryList *complete_reg_list) {
   int prev_read = -1;
   pid_list->pgid = 0;
   pid_list->pid_count = 0;
@@ -1549,7 +1668,7 @@ int launch_pipeline(ParsedCommand commands[], size_t command_count, int *history
         if (dup2(pipe_fd[1], STDOUT_FILENO) == -1) _exit(EXIT_FAILURE);
         close(pipe_fd[1]);
       }
-      int state = execute_command(commands[i], history_pending_counter, 1, jobs_list);
+      int state = execute_command(commands[i], history_pending_counter, 1, jobs_list, complete_reg_list);
       _exit(state == -1 ? EXIT_FAILURE : EXIT_SUCCESS);
     }
 
